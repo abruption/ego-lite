@@ -607,3 +607,107 @@ test("frame provenance ignores a ref token inside an accessible name", async () 
   );
   assert.equal(result.refs[1].frameId, "frame-child");
 });
+
+test("snapshot annotates ref-bound controls without rewriting quoted or framed neighbors", async () => {
+  const result = {
+    content: [
+      "root",
+      "  checkbox [ref=1]",
+      '  button "Existing name" [ref=2, loc=css:#schedule]',
+      '  text "literal [ref=1]"',
+      "  radio [ref=3]",
+      "  radio [ref=4]",
+    ].join("\r\n"),
+    refs: [
+      { refId: 1, backendNodeId: 10, role: "checkbox" },
+      { refId: 2, backendNodeId: 11, role: "button", loc: "css:#schedule" },
+      { refId: 3, backendNodeId: 10, role: "radio", frameId: "child" },
+      { refId: 4, backendNodeId: 12, role: "radio", frameId: "gone" },
+    ],
+  };
+  const calls = [];
+  await preparePageSnapshotResult(
+    {
+      async cdp(method, params, sessionId) {
+        calls.push([method, params, sessionId]);
+        if (sessionId === "gone-session") throw new Error("frame detached");
+        const control = (id, role, name, property, value) => ({
+          backendDOMNodeId: id,
+          role: { value: role },
+          name: { value: name },
+          properties: [{ name: property, value: { value } }],
+        });
+        return {
+          nodes:
+            sessionId === "page-session"
+              ? [
+                  control(
+                    10,
+                    "checkbox",
+                    'Only "available" [ref=2]',
+                    "checked",
+                    "mixed",
+                  ),
+                  control(
+                    11,
+                    "button",
+                    "Ignore replacement name",
+                    "disabled",
+                    true,
+                  ),
+                ]
+              : [control(10, "radio", "Child selection", "checked", "true")],
+        };
+      },
+    },
+    "page-session",
+    new Map([
+      ["child", "child-session"],
+      ["gone", "gone-session"],
+    ]),
+    result,
+  );
+
+  assert.deepEqual(calls, [
+    ["Accessibility.getFullAXTree", {}, "page-session"],
+    ["Accessibility.getFullAXTree", { frameId: "child" }, "child-session"],
+    ["Accessibility.getFullAXTree", { frameId: "gone" }, "gone-session"],
+  ]);
+  assert.equal(
+    result.content,
+    [
+      "root",
+      '  checkbox "Only \\"available\\" [ref=2]" [mixed] [ref=1]',
+      '  button "Existing name" [disabled] [ref=2, loc=css:#schedule]',
+      '  text "literal [ref=1]"',
+      '  radio "Child selection" [checked] [ref=3]',
+      "  radio [ref=4]",
+    ].join("\r\n"),
+  );
+});
+
+test("snapshot leaves colliding legacy refs untouched across frames", async () => {
+  const result = {
+    content:
+      "root\n  checkbox [ref=10]\n  iframe\n    root\n      checkbox [ref=10]",
+    refs: [
+      { backendNodeId: 10, role: "checkbox" },
+      { backendNodeId: 10, role: "checkbox", frameId: "child" },
+    ],
+  };
+  const before = result.content;
+  let reads = 0;
+  await preparePageSnapshotResult(
+    {
+      async cdp() {
+        reads++;
+        throw new Error("unexpected read");
+      },
+    },
+    "page-session",
+    new Map([["child", "child-session"]]),
+    result,
+  );
+  assert.equal(reads, 0);
+  assert.equal(result.content, before);
+});

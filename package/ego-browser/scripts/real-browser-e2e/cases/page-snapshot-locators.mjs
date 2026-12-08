@@ -42,6 +42,31 @@ export function pageSnapshotLocatorCase() {
       timeout: 2_000,
     });
 
+    await page.evaluate(() => {
+      const form = document.createElement("section");
+      form.innerHTML =
+        '<label for="available">Only available</label>' +
+        '<input id="available" type="checkbox">' +
+        '<label><input type="radio" name="seat" checked>Window</label>' +
+        '<button id="schedule" disabled>View schedule</button>';
+      form.querySelector("#available").addEventListener("change", (event) => {
+        form.querySelector("#schedule").disabled = !event.target.checked;
+      });
+      document.body.append(form);
+    });
+
+    const before = await page.snapshot({ scope: "full_page" });
+    assertIncludes(before, 'checkbox "Only available" [unchecked]');
+    assertIncludes(before, 'radio "Window" [checked]');
+    assertIncludes(before, 'button "View schedule" [disabled]');
+
+    await page.click('loc=role:checkbox[name="Only available"]');
+    const after = await page.snapshot({ scope: "full_page" });
+    assertIncludes(after, 'checkbox "Only available" [checked]');
+    assertIncludes(after, 'button "View schedule" [ref=');
+    assert(!after.includes('button "View schedule" [disabled]'),
+      "snapshot reflects the live enabled state");
+
     await page.close();
   `;
 }
