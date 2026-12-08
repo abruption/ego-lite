@@ -1,3 +1,4 @@
+import { egoErrorCode } from "./ego-errors.js";
 import { validateLocatorBackendNodes } from "./element-resolver.js";
 
 type SnapshotRef = {
@@ -33,6 +34,7 @@ type SnapshotServices = {
     method: string,
     params?: Record<string, unknown>,
     sessionId?: string,
+    timeoutMs?: number,
   ): Promise<any>;
 };
 
@@ -241,7 +243,143 @@ export async function preparePageSnapshotResult(
       ref.frameProvenance = rootContext.frameProvenance ?? "page";
     }
   }
+  await annotateSnapshotFormControls(
+    services,
+    pageSessionId,
+    iframeSessions,
+    result,
+  );
   return result;
+}
+
+type FormControlAXNode = {
+  backendDOMNodeId: number;
+  ignored?: boolean;
+  role?: { value?: string };
+  name?: { value?: string };
+  properties?: Array<{ name: string; value?: { value?: unknown } }>;
+};
+
+const FORM_STATE_AX_TIMEOUT_MS = 1_000;
+
+async function annotateSnapshotFormControls(
+  services: SnapshotServices,
+  pageSessionId: string,
+  iframeSessions: Map<string, string>,
+  result: SnapshotResult,
+): Promise<void> {
+  if (typeof result?.content !== "string") return;
+
+  // Legacy snapshots can fall back to backend node IDs, which are only unique
+  // within a renderer. Ambiguous text refs cannot be safely annotated.
+  const refsById = new Map<string, SnapshotRef>();
+  const ambiguousIds = new Set<string>();
+  for (const ref of result.refs ?? []) {
+    const id = ref.refId ?? ref.backendNodeId;
+    if (id === undefined) continue;
+    const key = String(id);
+    if (refsById.has(key)) ambiguousIds.add(key);
+    refsById.set(key, ref);
+  }
+
+  const groups = new Map<
+    string,
+    {
+      sessionId: string;
+      frameId?: string;
+      refs: Array<[string, SnapshotRef]>;
+      backendNodeIds: Set<number>;
+    }
+  >();
+  for (const [id, ref] of refsById) {
+    if (
+      ambiguousIds.has(id) ||
+      !ref.backendNodeId ||
+      ref.frameProvenance === "unknown" ||
+      !["button", "checkbox", "radio", "switch"].includes(ref.role ?? "")
+    )
+      continue;
+
+    const frameId = ref.frameId;
+    const sessionId = (frameId && iframeSessions.get(frameId)) || pageSessionId;
+    const key = JSON.stringify([sessionId, frameId]);
+    let group = groups.get(key);
+    if (!group) {
+      group = { sessionId, frameId, refs: [], backendNodeIds: new Set() };
+      groups.set(key, group);
+    }
+    group.refs.push([id, ref]);
+    group.backendNodeIds.add(ref.backendNodeId);
+  }
+
+  const controls = new Map<string, FormControlAXNode>();
+  await Promise.all(
+    [...groups.values()].map(
+      async ({ sessionId, frameId, refs, backendNodeIds }) => {
+        let response: { nodes?: FormControlAXNode[] };
+        try {
+          response = await services.cdp(
+            "Accessibility.getFullAXTree",
+            frameId ? { frameId } : {},
+            sessionId,
+            FORM_STATE_AX_TIMEOUT_MS,
+          );
+        } catch (error) {
+          const code = egoErrorCode(error);
+          if (
+            code === "EGO_TASK_SPACE_USER_IN_CONTROL" ||
+            code === "EGO_TASK_SPACE_INACTIVE"
+          ) {
+            throw error;
+          }
+          return;
+        }
+
+        const nodes = new Map(
+          (response.nodes ?? [])
+            .filter(
+              (node) =>
+                !node.ignored && backendNodeIds.has(node.backendDOMNodeId),
+            )
+            .map((node) => [node.backendDOMNodeId, node]),
+        );
+        for (const [id, ref] of refs) {
+          const node = nodes.get(ref.backendNodeId!);
+          if (node && node.role?.value === ref.role) controls.set(id, node);
+        }
+      },
+    ),
+  );
+  if (controls.size === 0) return;
+
+  const content = result.content;
+  result.content = content.replace(/[^\r\n]+/g, (line) => {
+    const refId = snapshotLineRefId(line);
+    const node = refId === undefined ? undefined : controls.get(refId);
+    if (!node) return line;
+
+    const metadata = findSnapshotMetadataStart(line);
+    let prefix = line.slice(0, metadata).trimEnd();
+    const role = node.role?.value;
+    if (role && prefix.trimStart() === role && node.name?.value) {
+      prefix += ` ${JSON.stringify(node.name.value)}`;
+    }
+
+    const checked = node.properties?.find(
+      (property) => property.name === "checked",
+    )?.value?.value;
+    if (checked === "true") prefix += " [checked]";
+    if (checked === "false") prefix += " [unchecked]";
+    if (checked === "mixed") prefix += " [mixed]";
+    if (
+      node.properties?.some(
+        (property) =>
+          property.name === "disabled" && property.value?.value === true,
+      )
+    )
+      prefix += " [disabled]";
+    return `${prefix} ${line.slice(metadata)}`;
+  });
 }
 
 async function backfillSnapshotFrameIds(
